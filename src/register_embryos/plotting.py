@@ -23,6 +23,7 @@ Two colouring schemes:
 from __future__ import annotations
 
 import zlib
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -46,6 +47,7 @@ __all__ = [
     "plot_additive_3d",
     "plot_additive_2d",
     "plot_additive_gene_2d",
+    "plot_gene_positivity_status_2d",
     "plot_registration_2d",
     "plot_gene_panels_2d",
     "plot_gene_by_embryo",
@@ -79,6 +81,24 @@ FALLBACK_RGB = [
     np.array([0.40, 1.00, 0.40]),
     np.array([1.00, 0.55, 0.10]),
     np.array([0.70, 0.50, 1.00]),
+]
+
+#: Qualitative palette for multi-gene positivity *categories* (plotting.py's
+#: ``plot_gene_positivity_status_2d``), kept separate from :data:`FALLBACK_RGB` so
+#: a combo swatch never coincides with an uncatalogued single gene's colour.
+#: Chosen in the spirit of matplotlib's ``tab10``/``Set2`` categorical palettes --
+#: mutually distinct, and deliberately not close to :data:`GENE_RGB`'s primary
+#: cyan/yellow/magenta hues, so a combo category reads as its own flat status
+#: rather than as a blend of the genes that make it up.
+COMBO_RGB = [
+    np.array([0.55, 0.35, 0.95]),   # violet
+    np.array([0.95, 0.55, 0.15]),   # amber
+    np.array([0.15, 0.65, 0.45]),   # teal green
+    np.array([0.85, 0.20, 0.35]),   # crimson
+    np.array([0.35, 0.55, 0.85]),   # steel blue
+    np.array([0.75, 0.75, 0.20]),   # olive
+    np.array([0.60, 0.30, 0.15]),   # brown
+    np.array([0.90, 0.45, 0.75]),   # pink
 ]
 
 #: The pipeline's constant positivity cut, aliased from :mod:`register_embryos.thresholds`
@@ -170,6 +190,89 @@ def _hex(rgb: Sequence[float]) -> str:
 
 def gene_hex(genes: Sequence[str]) -> Dict[str, str]:
     return {gene: _hex(gene_color(gene, i)) for i, gene in enumerate(genes)}
+
+
+def _combo_color(genes: Sequence[str]) -> np.ndarray:
+    """Full-intensity swatch for a co-positive combination, mixed the same way
+    :func:`additive_style` mixes real nuclei: sum the base hues, then rescale so
+    the brightest channel hits 1. Equal weighting per gene (no per-nucleus
+    intensity available for a legend key), so it is the combo's *characteristic*
+    hue, not a specific nucleus's.
+    """
+    mixed = np.sum([gene_color(g) for g in genes], axis=0)
+    peak = mixed.max()
+    return mixed / peak if peak > 1e-9 else mixed
+
+
+def _combo_qualitative_color(combo: Sequence[str]) -> np.ndarray:
+    """Flat, unrelated colour for a positivity *category* of two or more genes.
+
+    Deliberately **not** a mix of the constituent :func:`gene_color` hues --
+    :func:`_combo_color` does that, and is right for :func:`plot_additive_2d`'s
+    legend, which is describing a real additive-blended pixel colour. A discrete
+    status category is a different claim ("this nucleus is in the hand2+tbx5a
+    bucket", not "this pixel is some hand2 plus some tbx5a"), and drawing it as
+    the two genes' summed hue makes every combo look like a wash of its
+    ingredients -- worse the more genes are in it. So each observed combination
+    instead gets one colour from :data:`COMBO_RGB`, picked by hashing the
+    combination itself rather than the genes' individual colours.
+
+    Stable the same way :func:`gene_color` is stable: ``zlib.crc32`` (not the
+    salted built-in ``hash()``) over the *sorted*, ``+``-joined gene names, so
+    ``("hand2", "tbx5a")`` and ``("tbx5a", "hand2")`` -- the same biological
+    category, reached in whichever order the panel happened to list its genes --
+    land on the same colour, and that colour does not change between sessions.
+    """
+    key = "+".join(sorted(combo))
+    return COMBO_RGB[zlib.crc32(key.encode("utf-8")) % len(COMBO_RGB)]
+
+
+def _category_color(category: Sequence[str], theme: Theme) -> np.ndarray:
+    """Discrete colour for one positivity category, not a continuous blend.
+
+    ``()`` (negative) is the theme's silent grey, a single gene is its own
+    :func:`gene_color`, and two or more genes get one flat colour from
+    :func:`_combo_qualitative_color` -- unrelated to the constituent genes'
+    hues, precisely so a multi-gene category reads as its own distinct status
+    rather than as an additive mix of the genes it is made of. That additive
+    reading is exactly what :func:`plot_additive_2d`/:func:`plot_additive_gene_2d`
+    are for; this function exists to give the categorical alternative, so its
+    combo colours must not accidentally reproduce a blend.
+    """
+    if not category:
+        return theme.silent_rgb
+    if len(category) == 1:
+        return gene_color(category[0])
+    return _combo_qualitative_color(category)
+
+
+def _positivity_categories(
+    frame: pd.DataFrame,
+    gene_list: Sequence[str],
+    cuts: Dict[str, float],
+    require: str = "any",
+) -> Tuple[np.ndarray, List[Tuple[str, ...]], List[str]]:
+    """Per-nucleus positivity category, plus the ``keep`` mask :func:`positive_calls`
+    would use to filter this frame.
+
+    A category is the tuple of *measured* genes a nucleus clears, in ``gene_list``
+    order -- ``()`` for negative, one entry for single-positive, two or more for a
+    combination. A gene absent from this frame's panel (all-NaN) is dropped from
+    ``measured`` by :func:`~register_embryos.thresholds.positive_calls` and so never
+    appears in any category here either: unmeasured is not the same claim as
+    negative.
+
+    Returns ``(keep, categories, measured)`` -- ``keep`` reflects ``require``
+    exactly as :func:`~register_embryos.thresholds.positive_calls` defines it,
+    independent of the category assignment itself.
+    """
+    from .thresholds import positive_calls
+
+    keep, per_gene, measured = positive_calls(frame, gene_list, cuts, require=require)
+    categories = [
+        tuple(gene for gene, flag in zip(measured, row) if flag) for row in per_gene
+    ]
+    return keep, categories, measured
 
 
 def _resolve_coords(df: pd.DataFrame, coords: Optional[Sequence[str]]) -> List[str]:
@@ -307,7 +410,10 @@ def additive_style(
             "alpha": np.full(n, alpha_low),
             "summed": np.zeros(n),
             "hi_mask": np.zeros(n, dtype=bool),
+            "above": np.zeros((n, 0), dtype=bool),
             "genes": [],
+            "ceiling": 0.0,
+            "cuts": {},
             "theme": theme,
         }
 
@@ -358,7 +464,14 @@ def additive_style(
         "alpha": np.where(hi_mask, 1.0, alpha_low),
         "summed": summed,
         "hi_mask": hi_mask,
+        "above": above,
         "genes": gene_list,
+        # Exposed so a caller (the per-gene colorbar in plot_additive_gene_2d) can
+        # redraw this exact ramp without recomputing or duplicating the formula
+        # above -- `ceiling` is what "full colour" maps to, `cuts` is where the
+        # flat-grey-to-ramp jump sits, per gene.
+        "ceiling": ceiling,
+        "cuts": dict(zip(gene_list, (float(c) for c in cuts))),
         "theme": theme,
     }
 
@@ -673,6 +786,9 @@ def plot_additive_2d(
     panel_size: float = 5.0,
     z_aspect: Optional[float] = None,
     n_cols: Optional[int] = None,
+    combo_legend: bool = True,
+    max_combo_entries: int = 6,
+    legend_counts: bool = True,
     **style_kwargs,
 ):
     """Additive-overlay projections, one row per entry in ``source``.
@@ -702,6 +818,23 @@ def plot_additive_2d(
             with a single projection, where frames-as-rows would otherwise make a
             one-panel-wide column -- a seven-embryo cohort in one XY view is a
             35-inch strip as rows and a readable 4x2 grid here.
+        combo_legend: add a swatch for each co-positive gene combination that
+            actually occurs (pooled across every row plotted), alongside the
+            single-gene swatches -- e.g. "hand2+tbx5a (n=123)" in the blended
+            hue those two genes mix to. Without this, two genes whose additive
+            mix happens to land near a third gene's pure hue (or near each
+            other) are indistinguishable by eye. Off gives the old
+            single-gene-only legend.
+        max_combo_entries: cap on how many combinations get a swatch, by
+            frequency -- an eight-gene panel has up to 247 possible non-empty
+            combinations, most of which occur in a handful of nuclei and would
+            swamp the legend.
+        legend_counts: append each combo swatch's ``(n=...)`` count. On by
+            default here, where the legend is read next to *this* dataset's
+            numbers. :func:`plot_additive_gene_2d` turns it off, because there
+            the legend is meant as a plain colour key -- which hue is which gene
+            and what a mix means -- read the same way whatever data is plotted,
+            not a per-dataset frequency table.
 
     Colours, sizes and opacities are written as explicit per-point RGBA arrays rather
     than passed as scalar ``alpha=``: a scalar would apply one opacity to the whole
@@ -812,6 +945,35 @@ def plot_additive_2d(
                        linewidth=0.5, label=g)
         for g in gene_list
     ]
+
+    if combo_legend and len(gene_list) > 1:
+        # Which gene sets actually co-occur, pooled across every row plotted --
+        # a single-gene swatch says nothing about what a double (or triple)
+        # positive looks like, which is exactly the ambiguity "neon green" runs
+        # into when two different genes' hues mix to nearly the same colour as
+        # a third gene's pure hue.
+        combo_counts: Counter = Counter()
+        for st in styled.values():
+            above = np.asarray(st.get("above"))
+            st_genes = st.get("genes", gene_list)
+            if above is None or above.ndim != 2 or above.shape[1] != len(st_genes):
+                continue
+            for row in above:
+                combo = tuple(g for g, flag in zip(st_genes, row) if flag)
+                if len(combo) > 1:
+                    combo_counts[combo] += 1
+        for combo, count in combo_counts.most_common(max_combo_entries):
+            color = _combo_color(combo)
+            combo_label = (
+                f"{'+'.join(combo)}  (n={count:,})" if legend_counts
+                else "+".join(combo)
+            )
+            handles.append(mpatches.Patch(
+                facecolor=_hex(color),
+                edgecolor="none" if dark else "#555555",
+                linewidth=0.5, label=combo_label,
+            ))
+
     if handles:
         flat_axes[grid_cols - 1].legend(handles=handles, fontsize=8, loc="upper right",
                            facecolor=theme.paper, labelcolor=theme.font,
@@ -821,6 +983,80 @@ def plot_additive_2d(
     fig.tight_layout()
     _save_fig(fig, theme, save_path)
     return fig
+
+
+def _add_gene_intensity_colorbars(
+    fig,
+    gene_list: Sequence[str],
+    pooled_summed: Sequence[np.ndarray],
+    frames: Sequence[Tuple[str, pd.DataFrame]],
+    threshold,
+    quantile_clip: float,
+    color_scale: str,
+    min_saturation: float,
+    color_gamma: float,
+    theme: "Theme",
+    n_stops: int = 256,
+) -> None:
+    """One colorbar per gene, redrawing :func:`additive_style`'s ramp exactly.
+
+    Not a new colour scheme: for a nucleus positive in only one channel (gated,
+    which is :func:`plot_additive_gene_2d`'s default), the colour ``additive_style``
+    actually draws is flat ``theme.silent_rgb`` below that gene's cut, then a blend
+    from ``silent_rgb`` up to the gene's own hue as the channel sum climbs to the
+    ``quantile_clip`` ceiling. That is the exact formula reproduced below, sampled
+    into a hard step colormap rather than a smooth one so the grey/colour jump at
+    the cut is shown as it actually is, not blurred into a gradient that never
+    existed in the figure.
+
+    Silently does nothing for ``color_scale != "intensity"``: that flat-then-ramp
+    shape is specific to the intensity scale, and ``additive_style``'s ``"full"``
+    scale has no ceiling-dependent gradient for a colorbar to show.
+
+    One ceiling and one cut per gene serve every colorbar, pooled across
+    ``frames`` rather than recomputed per frame -- see
+    :func:`plot_additive_gene_2d`'s ``show_gene_colorbars`` docstring for why one
+    representative colorbar beats one per frame.
+    """
+    if color_scale != "intensity":
+        return
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import ListedColormap, Normalize
+
+    # Captured before any colorbar axes exist, so later calls steal space from
+    # only the original panels -- not from colorbars added by an earlier gene.
+    panel_axes = list(fig.axes)
+
+    pooled = np.concatenate(list(pooled_summed)) if len(pooled_summed) else np.zeros(0)
+    ceiling = float(np.quantile(pooled, quantile_clip)) if pooled.size else 0.0
+    ceiling = max(ceiling, 1e-9)
+    pooled_frame = pd.concat([frame for _, frame in frames], ignore_index=True)
+    cuts = resolve_gene_cuts(pooled_frame, gene_list, threshold)
+
+    for gene in gene_list:
+        cut = float(cuts[gene])
+        x = np.linspace(0.0, ceiling, n_stops)
+        colors = np.tile(theme.silent_rgb, (n_stops, 1))
+        above = x >= cut
+        if above.any():
+            normalised = np.clip(x[above] / (ceiling + 1e-9), 0, 1)
+            strength = min_saturation + (1.0 - min_saturation) * normalised ** color_gamma
+            gc = gene_color(gene)
+            colors[above] = (
+                theme.silent_rgb[None, :] * (1.0 - strength[:, None])
+                + gc[None, :] * strength[:, None]
+            )
+        cmap = ListedColormap(np.clip(colors, 0, 1))
+        mappable = ScalarMappable(norm=Normalize(vmin=0, vmax=ceiling), cmap=cmap)
+        cbar = fig.colorbar(
+            mappable, ax=panel_axes, location="right", label=gene,
+            fraction=0.035, pad=0.02,
+        )
+        ticks = sorted({0.0, cut, ceiling})
+        cbar.set_ticks(ticks)
+        cbar.set_ticklabels([
+            f"{t:.3g}" + ("  (thr)" if t == cut else "") for t in ticks
+        ])
 
 
 def plot_additive_gene_2d(
@@ -839,6 +1075,7 @@ def plot_additive_gene_2d(
     quantile_clip: float = 0.95,
     size_range: Tuple[float, float] = (1.0, 14.0),
     gate_below_threshold: bool = True,
+    show_gene_colorbars: bool = True,
     style_kwargs: Optional[Dict[str, object]] = None,
     save_path: Optional[str | Path] = None,
     verbose: bool = True,
@@ -898,6 +1135,28 @@ def plot_additive_gene_2d(
             ``color_gamma``, ``min_saturation``, ``alpha_low``. A dict rather than
             ``**kwargs`` because the loose keywords here go to
             :func:`plot_additive_2d`.
+        show_gene_colorbars: append one colorbar per gene in ``gene_list`` order,
+            reproducing the exact ramp a nucleus positive in only that channel is
+            drawn with: flat theme-grey below its cut, then a blend from grey up to
+            the gene's full hue as intensity climbs to the ``quantile_clip``
+            ceiling. It is a legend for the continuous half of the encoding that the
+            combo/single-gene swatches do not cover -- those say *which* hue means
+            which gene, this says what a paler or brighter dot of that hue means.
+            Built as a hard 256-step :class:`~matplotlib.colors.ListedColormap`
+            rather than a smooth gradient, so the grey/colour jump at the cut is
+            reproduced exactly rather than blurred into a gradient that never
+            existed in the actual figure. Only meaningful for
+            ``color_scale="intensity"`` (the default); silently skipped if
+            ``style_kwargs`` overrides that, since the flat-then-ramp shape does
+            not apply to ``"full"``. When several frames are plotted, one
+            ceiling/cut per gene is used for every colorbar rather than one
+            colorbar per frame: the ceiling is the ``quantile_clip`` quantile of
+            ``summed`` pooled across every frame drawn, and the cut is resolved
+            once against the pooled table. For a plain numeric ``threshold`` (the
+            common case) that is exactly what every frame actually used; for a
+            data-driven spec (``"otsu"``, ``"q0.9"``, a per-embryo results dict)
+            it is representative rather than exact, since those cuts differ frame
+            to frame and one colorbar cannot show all of them at once.
 
     Prints the positive fraction per frame and per gene;
     :func:`~register_embryos.thresholds.positive_fraction` returns the same table
@@ -923,6 +1182,7 @@ def plot_additive_gene_2d(
     kept_frames: List[Tuple[str, pd.DataFrame]] = []
     styles: Dict[str, Dict[str, object]] = {}
     rows = []
+    pooled_summed: List[np.ndarray] = []
     for frame_label, frame in frames:
         cuts = resolve_gene_cuts(frame, gene_list, threshold, embryo_id=frame_label)
         keep, per_gene, measured = positive_calls(frame, gene_list, cuts, require=require)
@@ -934,6 +1194,7 @@ def plot_additive_gene_2d(
             quantile_clip=quantile_clip, size_range=size_range,
             gate_below_threshold=gate_below_threshold, **style_kwargs,
         )
+        pooled_summed.append(np.asarray(style["summed"]))
         styles[frame_label] = {
             key: (np.asarray(value)[keep] if key in ("rgb", "hex", "sizes", "alpha",
                                                      "summed", "hi_mask")
@@ -971,11 +1232,315 @@ def plot_additive_gene_2d(
         )
     if n_cols is None and len(coord_sets) == 1 and len(kept_frames) > 1:
         n_cols = min(4, len(kept_frames))
-    return plot_additive_2d(
+    # The legend here is read as a plain colour key (which hue is which gene, what
+    # a mix means), not a per-dataset frequency table -- so combo swatches drop
+    # the `(n=...)` count that plot_additive_2d shows by default. Still
+    # overridable through plot_kwargs, the same way every other loose keyword
+    # here reaches plot_additive_2d.
+    plot_kwargs.setdefault("legend_counts", False)
+    # save_path is applied after the colorbars below are added, not here -- saving
+    # inside plot_additive_2d would write the figure one step too early and miss them.
+    fig = plot_additive_2d(
         kept_frames, coord_sets=coord_sets, style_of=styles, mode=mode,
-        genes=gene_list, suptitle=suptitle, save_path=save_path,
+        genes=gene_list, suptitle=suptitle, save_path=None,
         n_cols=n_cols, **plot_kwargs,
     )
+
+    if show_gene_colorbars and gene_list:
+        # plot_additive_2d already called tight_layout() on the panels above; a
+        # second pass here is neither necessary nor safe -- fig.colorbar(ax=...)
+        # does its own gridspec adjustment to make room, and re-running
+        # tight_layout afterward is what actually produces matplotlib's "Axes
+        # not compatible with tight_layout" warning for colorbar axes.
+        _add_gene_intensity_colorbars(
+            fig, gene_list, pooled_summed, frames, threshold,
+            quantile_clip=quantile_clip,
+            color_scale=style_kwargs.get("color_scale", "intensity"),
+            min_saturation=style_kwargs.get("min_saturation", 0.18),
+            color_gamma=style_kwargs.get("color_gamma", 1.0),
+            theme=theme_for(mode),
+        )
+
+    _save_fig(fig, theme_for(mode), save_path)
+    return fig
+
+
+def plot_gene_positivity_status_2d(
+    source,
+    threshold=INTENSITY_THRESH,
+    genes: Optional[Sequence[str]] = None,
+    mode: str = "dark",
+    coords: Optional[Sequence[str]] = None,
+    require: str = "any",
+    keep_silent: bool = True,
+    projections: Sequence[str] = ("XY",),
+    n_cols: Optional[int] = None,
+    label: Optional[str] = None,
+    suptitle: str = "",
+    size_scale: float = 2.0,
+    stroke_color: str = "black",
+    stroke_width: float = 0.3,
+    silent_alpha: float = 0.85,
+    silent_stroke_alpha: float = 0.4,
+    colored_stroke_alpha: float = 1.0,
+    size_range: Tuple[float, float] = (1.0, 14.0),
+    panel_size: float = 5.0,
+    z_aspect: Optional[float] = None,
+    max_categories: int = 6,
+    save_path: Optional[str | Path] = None,
+    verbose: bool = True,
+):
+    """Categorical positivity call for a gene panel: negative / single / double / ...
+
+    :func:`plot_additive_gene_2d` answers "how much of each gene, blended" -- every
+    nucleus gets a continuous hue from its channel mix. This answers a different
+    question: "which discrete set of genes is this nucleus positive for". A nucleus
+    is negative, single-positive for one gene, double-positive for two, and so on,
+    with no continuous blending inside a category -- two double-positives for the
+    same pair of genes are drawn identically whatever their relative intensities,
+    because the point here is the combinatorics of *which* genes cleared the cut,
+    not *how much*. That is the reading you want when the question is "where do
+    hand2 and tbx5a overlap" rather than "how bright is hand2 here".
+
+    That contrast has to hold in the colours too, not just the size/opacity split:
+    a single-gene category keeps its usual :func:`gene_color`, but a two-or-more
+    category is drawn in one flat colour from a small qualitative palette
+    (:func:`_combo_qualitative_color`), *not* the constituent genes' hues summed
+    together. Mixing hues is exactly what makes :func:`plot_additive_2d`'s combo
+    swatches read as "a bit of A plus a bit of B", which is the right reading
+    there and the wrong one here -- a status category is not a blend, and drawing
+    it as one would make this figure look like a low-resolution copy of the
+    additive one instead of the different, categorical thing it is meant to be.
+
+    The same call works on either registered embryos or an atlas, exactly like
+    :func:`plot_additive_gene_2d`:
+
+    >>> plot_gene_positivity_status_2d(registered, threshold=0.05)   # rows = embryos
+    >>> plot_gene_positivity_status_2d(atlas, threshold="q0.9")      # one composite
+
+    and for the same reason a threshold is not portable between the two spaces: an
+    atlas point is a k-nearest-neighbour average of per-embryo means, which raises
+    the floor and lowers the peaks relative to any one embryo, so a cut tuned on
+    embryos over-calls an atlas built from them.
+
+    A gene absent from a frame's panel (all-NaN, the shape a rotating-partner
+    design produces) is excluded from that frame's categorisation rather than
+    counted negative -- see :func:`~register_embryos.thresholds.positive_calls`.
+    So the same nucleus can be "negative for hand2+tbx1" in one embryo and just
+    "negative for hand2" in another, and the category names differ frame to frame
+    for exactly that reason.
+
+    Args:
+        source: an :class:`~register_embryos.atlas.Atlas`, a registered nucleus
+            table (split into one row per ``embryo_id``), a single frame, a
+            ``{label: frame}`` mapping, or ``[(label, frame), ...]`` -- anything
+            :func:`~register_embryos.thresholds.as_frames` accepts.
+        threshold: any spec :func:`~register_embryos.thresholds.resolve_gene_cuts`
+            takes -- a number, a ``{gene: cut}`` mapping, the ``results`` dict from
+            :func:`~register_embryos.thresholds.call_thresholds`, ``"otsu"``, or a
+            positive-rate quantile like ``"q0.9"``. String specs are recomputed per
+            frame, so each embryo (or the atlas) gets its own cut.
+        require: ``"any"``/``"all"``, passed to
+            :func:`~register_embryos.thresholds.positive_calls` to decide which
+            nuclei are *drawn* when ``keep_silent=False`` -- "any" keeps a nucleus
+            positive for at least one gene, "all" keeps only the co-expressing
+            core positive for every gene measured in that frame. It does not
+            change how a drawn nucleus is categorised: that is always the exact
+            set of genes it cleared, whichever ``require`` kept it in the figure.
+        keep_silent: draw negative nuclei as grey context (the default), the same
+            rationale as :func:`plot_additive_gene_2d` -- without them a strict cut
+            leaves a handful of coloured dots with no anatomy to place them
+            against. ``False`` drops them, which is the view that makes a
+            too-low threshold's over-calling obvious.
+        projections: which panels to draw, from ``"XY"``/``"XZ"``/``"YZ"``.
+        n_cols: with one projection, reflow the frames into a grid this wide
+            instead of a single tall column of embryos. Defaults to 4 for a
+            multi-embryo cohort; refused with more than one projection, the same
+            restriction as :func:`plot_additive_2d`.
+        size_scale / stroke_color / stroke_width / silent_alpha /
+            silent_stroke_alpha / colored_stroke_alpha: drawing knobs shared with
+            :func:`plot_additive_2d` -- same names, same defaults, so a positivity
+            figure and an additive figure of the same cohort are styled to match.
+        size_range: ``(negative, positive)`` marker sizes -- two-tier, not a
+            continuous ramp, because there is no per-nucleus intensity left once a
+            nucleus is reduced to a discrete category.
+        max_categories: cap on how many multi-gene combinations get a legend
+            swatch, by how often they occur -- mirrors
+            :func:`plot_additive_2d`'s ``max_combo_entries``. Negative and every
+            single gene always get an entry regardless of this cap (there are at
+            most ``len(genes)`` of those); only combinations of two or more genes
+            are capped, since an eight-gene panel has up to 247 of them and most
+            would occur in a handful of nuclei.
+
+    Prints the positive fraction per frame and, unlike
+    :func:`plot_additive_gene_2d`, a per-category breakdown -- how many nuclei
+    landed in each discrete status, pooled across every frame drawn.
+    """
+    import matplotlib
+    import matplotlib.patches as mpatches
+    import matplotlib.pyplot as plt
+    from .thresholds import as_frames
+
+    matplotlib.rcParams["pdf.fonttype"] = 42
+    matplotlib.rcParams["ps.fonttype"] = 42
+
+    theme = theme_for(mode)
+    dark = theme.is_dark
+    frames = as_frames(source, label=label)
+    if not frames:
+        raise ValueError("nothing to plot: no frames in source")
+
+    wanted = {str(p).upper() for p in projections}
+    coord_cols = _resolve_coords(frames[0][1], coords)
+    coord_sets = [c for c in _projection_cols(coord_cols) if c[2] in wanted]
+    if not coord_sets:
+        raise ValueError(
+            f"no panels left: projections={tuple(projections)} matched none of "
+            f"'XY', 'XZ', 'YZ'"
+        )
+    gene_list = _resolve_genes(frames[0][1], genes)
+    stroke_rgb = matplotlib.colors.to_rgb(stroke_color)
+    size_min, size_max = size_range
+
+    kept_frames: List[Tuple[str, pd.DataFrame]] = []
+    rgb_of: Dict[str, np.ndarray] = {}
+    positive_of: Dict[str, np.ndarray] = {}
+    category_counts: Counter = Counter()
+    rows = []
+
+    for frame_label, frame in frames:
+        cuts = resolve_gene_cuts(frame, gene_list, threshold, embryo_id=frame_label)
+        keep, categories, measured = _positivity_categories(
+            frame, gene_list, cuts, require=require
+        )
+        if keep_silent:
+            keep = np.ones(len(frame), dtype=bool)
+
+        rgb = np.array([_category_color(cat, theme) for cat in categories]) \
+            if len(frame) else np.zeros((0, 3))
+        positive = np.array([len(cat) > 0 for cat in categories], dtype=bool)
+
+        rgb_of[frame_label] = rgb[keep]
+        positive_of[frame_label] = positive[keep]
+        kept_frames.append((frame_label, frame.iloc[keep]))
+        category_counts.update(cat for cat, k in zip(categories, keep) if k)
+
+        n = len(frame)
+        n_pos = int(positive.sum())
+        rows.append({
+            "label": frame_label, "measured": measured, "n": n,
+            "n_positive": n_pos,
+            "positive_fraction": n_pos / n if n else np.nan,
+        })
+
+    if verbose:
+        spec = threshold if isinstance(threshold, (str, float, int)) else "per-gene"
+        print(f"  [POSITIVITY STATUS] threshold={spec}, require={require}, "
+              f"genes={gene_list}, "
+              f"{'keeping' if keep_silent else 'dropping'} negative nuclei")
+        for row in rows:
+            print(f"    {str(row['label'])[:44]:44s} measured={row['measured']} "
+                  f"{row['n_positive']:7,d}/{row['n']:,} = "
+                  f"{row['positive_fraction']:6.1%} positive for >=1 gene")
+        total = sum(category_counts.values())
+        print(f"    category breakdown (n={total:,} drawn):")
+        for cat, count in sorted(category_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            cat_label = "negative" if not cat else "+".join(cat)
+            frac = count / total if total else np.nan
+            print(f"      {cat_label:32s} {count:7,d}  ({frac:6.1%})")
+        empty = [lbl for lbl, frame in kept_frames if frame.empty]
+        if empty:
+            print(f"    [WARN] threshold left nothing to draw for: {', '.join(empty)}")
+
+    if n_cols is not None and len(coord_sets) > 1:
+        raise ValueError(
+            f"n_cols reflows frames into a grid and needs exactly one projection; "
+            f"got {len(coord_sets)} ({', '.join(c[2] for c in coord_sets)})"
+        )
+    if n_cols is None and len(coord_sets) == 1 and len(kept_frames) > 1:
+        n_cols = min(4, len(kept_frames))
+
+    panels = [(row_label, df, coord_set)
+              for row_label, df in kept_frames for coord_set in coord_sets]
+    grid_cols = len(coord_sets) if n_cols is None else max(1, min(int(n_cols), len(panels)))
+    grid_rows = int(np.ceil(len(panels) / grid_cols))
+
+    fig, axes = plt.subplots(
+        grid_rows, grid_cols,
+        figsize=(panel_size * grid_cols, panel_size * grid_rows),
+        facecolor=theme.paper, squeeze=False,
+    )
+    flat_axes = [ax for row in axes for ax in row]
+    for ax in flat_axes[len(panels):]:
+        ax.set_visible(False)
+
+    for index, (row_label, df, (cx, cy, panel)) in enumerate(panels):
+        rgb = rgb_of[row_label]
+        positive = positive_of[row_label]
+        sizes = np.where(positive, size_max, size_min) * size_scale
+
+        ax = flat_axes[index]
+        ax.set_facecolor(theme.paper)
+        xv, yv = df[cx].to_numpy(), df[cy].to_numpy()
+
+        # Negative first (translucent) so positive nuclei, drawn opaque on top,
+        # are never occluded by the grey background layer -- same two-layer
+        # order as plot_additive_2d, for the same reason.
+        layers = [(~positive, silent_alpha, silent_stroke_alpha),
+                  (positive, 1.0, colored_stroke_alpha)]
+        for mask, fill_alpha, stroke_alpha in layers:
+            k = int(mask.sum())
+            if not k:
+                continue
+            face = np.column_stack([rgb[mask], np.full(k, fill_alpha)])
+            edge = np.column_stack([np.tile(stroke_rgb, (k, 1)),
+                                    np.full(k, stroke_alpha)])
+            ax.scatter(xv[mask], yv[mask], c=face, s=sizes[mask],
+                       edgecolors=edge, linewidths=stroke_width,
+                       rasterized=dark)
+
+        if row_label and len(coord_sets) > 1:
+            title = f"{row_label} — {panel}"
+        else:
+            title = row_label or panel
+        _style_axes(ax, theme, cx, cy, title, z_aspect=z_aspect)
+        for spine in ax.spines.values():
+            spine.set_visible(not dark)
+            spine.set_edgecolor("#cccccc")
+
+    handles = [mpatches.Patch(
+        facecolor=_hex(theme.silent_rgb),
+        edgecolor="none" if dark else "#555555", linewidth=0.5,
+        label=f"negative  (n={category_counts.get((), 0):,})",
+    )]
+    for gene in gene_list:
+        handles.append(mpatches.Patch(
+            facecolor=_hex(gene_color(gene)),
+            edgecolor="none" if dark else "#555555", linewidth=0.5,
+            label=f"{gene}  (n={category_counts.get((gene,), 0):,})",
+        ))
+    combos = sorted(
+        (item for item in category_counts.items() if len(item[0]) > 1),
+        key=lambda item: item[1], reverse=True,
+    )
+    for combo, count in combos[:max_categories]:
+        handles.append(mpatches.Patch(
+            facecolor=_hex(_combo_qualitative_color(combo)),
+            edgecolor="none" if dark else "#555555", linewidth=0.5,
+            label=f"{'+'.join(combo)}  (n={count:,})",
+        ))
+
+    if handles:
+        flat_axes[grid_cols - 1].legend(
+            handles=handles, fontsize=8, loc="upper right",
+            facecolor=theme.paper, labelcolor=theme.font,
+            edgecolor="#cccccc", framealpha=0.9,
+        )
+    if suptitle:
+        fig.suptitle(suptitle, color=theme.font, fontsize=13)
+    fig.tight_layout()
+    _save_fig(fig, theme, save_path)
+    return fig
 
 
 def plot_gene_panels_2d(

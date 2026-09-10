@@ -31,6 +31,7 @@ is all background -- is flagged instead of being silently cut in half.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -53,6 +54,7 @@ __all__ = [
     "resolve_gene_cuts",
     "positive_calls",
     "positive_fraction",
+    "co_expression_table",
 ]
 
 #: Below this valley depth a split is not trustworthy.
@@ -719,4 +721,58 @@ def positive_fraction(
             cut = "" if not np.isfinite(row["threshold"]) else f"thr={row['threshold']:.4f}  "
             print(f"    {str(row['label'])[:44]:44s} {row['gene']:8s} {cut}"
                   f"{row['n_positive']:7,d}/{row['n']:,} = {row['positive_fraction']:6.1%}")
+    return table
+
+
+def co_expression_table(
+    source,
+    genes: Optional[Sequence[str]] = None,
+    threshold=DEFAULT_THRESHOLD,
+    label: Optional[str] = None,
+    min_combo_size: int = 0,
+    verbose: bool = False,
+) -> pd.DataFrame:
+    """Every observed combination of positive genes, per frame, with counts.
+
+    :func:`positive_fraction` answers "how often is each gene on"; this answers
+    "which genes are on *together*, and how often" -- the full breakdown rather
+    than the handful of swatches a legend has room for
+    (:func:`~register_embryos.plotting.plot_additive_2d`'s ``combo_legend``
+    caps at ``max_combo_entries``; this has no cap).
+
+    One row per ``(frame, combo)``, sorted within each frame by descending
+    count. A nucleus positive for nothing gets combo ``"<negative>"`` (size 0),
+    included by default so ``fraction`` sums to 1.0 per frame.
+
+    Args:
+        min_combo_size: drop combos with fewer genes than this. ``1`` hides the
+            ``<negative>`` row; ``2`` shows only actual co-expression, hiding
+            single-gene rows too.
+    """
+    frames = as_frames(source, label=label)
+    rows = []
+    for frame_label, frame in frames:
+        gene_list = gene_columns(frame, genes)
+        cuts = resolve_gene_cuts(frame, gene_list, threshold, embryo_id=frame_label)
+        _, per_gene, measured = positive_calls(frame, gene_list, cuts, require="any")
+        n = len(frame)
+        combo_counts: Counter = Counter(
+            tuple(g for g, flag in zip(measured, row) if flag) for row in per_gene
+        )
+        for combo, count in combo_counts.most_common():
+            if len(combo) < min_combo_size:
+                continue
+            rows.append({
+                "label": frame_label,
+                "combo": "+".join(combo) if combo else "<negative>",
+                "n_genes": len(combo),
+                "n": count,
+                "fraction": count / n if n else np.nan,
+            })
+    table = pd.DataFrame(rows)
+    if verbose and not table.empty:
+        print(f"  [CO-EXPRESSION] threshold={threshold}")
+        for _, row in table.iterrows():
+            print(f"    {str(row['label'])[:36]:36s} {row['combo']:32s} "
+                  f"{row['n']:7,d}  ({row['fraction']:6.1%})")
     return table

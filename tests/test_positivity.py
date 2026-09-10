@@ -20,9 +20,15 @@ matplotlib.use("Agg")
 from register_embryos.atlas import build_atlas
 from register_embryos.plotting import (
     DARK,
+    _category_color,
+    _combo_color,
+    _combo_qualitative_color,
+    _positivity_categories,
     additive_style,
     gene_color,
+    plot_additive_2d,
     plot_additive_gene_2d,
+    plot_gene_positivity_status_2d,
 )
 from register_embryos.thresholds import (
     DEFAULT_THRESHOLD,
@@ -277,12 +283,19 @@ def test_unknown_color_scale_is_refused():
         additive_style(pd.DataFrame({"hand2": [0.5]}), ["hand2"], color_scale="hsv")
 
 
+def _panel_axes(fig):
+    """This module's own panels, excluding the per-gene colorbar axes matplotlib
+    appends alongside them -- a colorbar's own colour patches are a collection
+    too, and would otherwise inflate a "how many points got drawn" count."""
+    return [ax for ax in fig.axes if ax.get_label() != "<colorbar>"]
+
+
 def test_silent_nuclei_are_kept_by_default_and_can_be_dropped(cohort, tmp_path):
     """Grey context by default; ``keep_silent=False`` is the strict view."""
     default = plot_additive_gene_2d(
         cohort, threshold=0.05, verbose=False, save_path=tmp_path / "default.png")
     drawn_by_default = sum(
-        int(c.get_offsets().shape[0]) for ax in default.axes for c in ax.collections)
+        int(c.get_offsets().shape[0]) for ax in _panel_axes(default) for c in ax.collections)
     matplotlib.pyplot.close(default)
     assert drawn_by_default == len(cohort)
 
@@ -294,7 +307,7 @@ def test_silent_nuclei_are_kept_by_default_and_can_be_dropped(cohort, tmp_path):
         )
         drawn[keep_silent] = sum(
             int(collection.get_offsets().shape[0])
-            for ax in fig.axes for collection in ax.collections
+            for ax in _panel_axes(fig) for collection in ax.collections
         )
         matplotlib.pyplot.close(fig)
     assert drawn[False] < drawn[True] == len(cohort)
@@ -304,7 +317,7 @@ def test_one_projection_reflows_into_a_grid(cohort, tmp_path):
     fig = plot_additive_gene_2d(
         cohort, n_cols=2, verbose=False, save_path=tmp_path / "grid.png",
     )
-    visible = [ax for ax in fig.axes if ax.get_visible()]
+    visible = [ax for ax in _panel_axes(fig) if ax.get_visible()]
     assert len(visible) == 2          # two embryos, one projection, two columns
     matplotlib.pyplot.close(fig)
 
@@ -328,6 +341,181 @@ def test_an_atlas_plots_from_the_same_call(cohort, tmp_path):
 def test_unmatched_projection_names_are_an_error_not_an_empty_figure(cohort):
     with pytest.raises(ValueError, match="no panels left"):
         plot_additive_gene_2d(cohort, projections=("saggital",), verbose=False)
+
+
+# -- discrete positivity status, as opposed to a continuous additive blend ----
+
+def test_negative_nucleus_gets_the_theme_silent_grey():
+    assert np.allclose(_category_color((), DARK), DARK.silent_rgb)
+
+
+def test_single_positive_nucleus_gets_its_own_gene_colour():
+    assert np.allclose(_category_color(("hand2",), DARK), gene_color("hand2"))
+
+
+def test_double_positive_nucleus_gets_the_qualitative_combo_colour():
+    """Categorical, not additive: a double must not reproduce _combo_color's mix."""
+    combo = ("hand2", "tbx1")
+    assert np.allclose(_category_color(combo, DARK), _combo_qualitative_color(combo))
+    # And it must genuinely be a different recipe from the old (buggy) behaviour,
+    # not coincidentally the same swatch by chance of the palette.
+    assert not np.allclose(_category_color(combo, DARK), _combo_color(combo))
+
+    # Category tuples are still built in gene_list order (positivity_categories'
+    # job), but the qualitative colour itself must be order-independent -- the
+    # same biological combo, met via either gene ordering, is one status.
+    reversed_combo = ("tbx1", "hand2")
+    assert np.allclose(
+        _combo_qualitative_color(combo), _combo_qualitative_color(reversed_combo)
+    )
+    cuts = {"hand2": 0.05, "tbx1": 0.05}
+    df = pd.DataFrame({"hand2": [0.8], "tbx1": [0.6]})
+    _, categories, _ = _positivity_categories(df, ["hand2", "tbx1"], cuts)
+    assert categories == [("hand2", "tbx1")]
+    _, categories_reordered, _ = _positivity_categories(df, ["tbx1", "hand2"], cuts)
+    assert categories_reordered == [("tbx1", "hand2")]
+
+
+def test_combo_qualitative_color_is_deterministic_across_calls():
+    combo = ("hand2", "tbx5a")
+    first = _combo_qualitative_color(combo)
+    second = _combo_qualitative_color(combo)
+    assert np.array_equal(first, second)
+    # A fresh categorisation run (a new frame, new df) must land on the same
+    # colour too -- it must not depend on call order or what else was plotted.
+    cuts = {"hand2": 0.05, "tbx5a": 0.05}
+    df = pd.DataFrame({"hand2": [0.9], "tbx5a": [0.7]})
+    _, categories, _ = _positivity_categories(df, ["hand2", "tbx5a"], cuts)
+    assert np.array_equal(_combo_qualitative_color(categories[0]), first)
+
+
+def test_different_combos_get_different_qualitative_colours():
+    # Picked to land in different COMBO_RGB slots (checked directly against the
+    # crc32 hash rather than assumed) -- with only 8 palette entries some other
+    # combo triple would be a genuine, expected hash collision, not a bug.
+    a = _combo_qualitative_color(("hand2", "tbx1"))
+    b = _combo_qualitative_color(("hand2", "wt1a"))
+    c = _combo_qualitative_color(("wt1a", "osr1"))
+    assert not np.allclose(a, b)
+    assert not np.allclose(a, c)
+    assert not np.allclose(b, c)
+
+
+def test_combo_qualitative_color_is_unrelated_to_its_constituent_genes():
+    """The whole point: a combo swatch must not reproduce either gene's own hue."""
+    combo = ("hand2", "tbx1")
+    combo_rgb = _combo_qualitative_color(combo)
+    assert not np.allclose(combo_rgb, gene_color("hand2"))
+    assert not np.allclose(combo_rgb, gene_color("tbx1"))
+    # Nor the old additive mix of the two, which is the bug this replaces.
+    assert not np.allclose(combo_rgb, _combo_color(combo))
+
+
+def test_an_unmeasured_gene_is_dropped_from_the_category_not_called_negative(cohort):
+    """The rotating-panel case: e0 never carries pax2a, e1 never carries tbx1."""
+    e0 = cohort[cohort["embryo_id"] == "e0"].reset_index(drop=True)
+    cuts = {"hand2": 0.05, "tbx1": 0.05, "pax2a": 0.05}
+    _, categories, measured = _positivity_categories(
+        e0, ["hand2", "tbx1", "pax2a"], cuts
+    )
+    assert measured == ["hand2", "tbx1"]
+    # No category ever names pax2a for e0 -- neither positive nor (implicitly)
+    # negative, because it was never measured here.
+    assert all("pax2a" not in cat for cat in categories)
+    # And a nucleus positive for both of e0's real genes is a double, not a triple
+    # padded out with an unmeasured one.
+    both = e0.index[(e0["hand2"] >= 0.05) & (e0["tbx1"] >= 0.05)]
+    assert len(both) > 0
+    assert categories[both[0]] == ("hand2", "tbx1")
+
+
+def test_positivity_status_runs_on_a_plain_dataframe(cohort, tmp_path):
+    e0 = cohort[cohort["embryo_id"] == "e0"]
+    fig = plot_gene_positivity_status_2d(
+        e0, threshold=0.05, verbose=False, save_path=tmp_path / "single_frame.png",
+    )
+    assert (tmp_path / "single_frame.png").exists()
+    matplotlib.pyplot.close(fig)
+
+
+def test_positivity_status_runs_on_a_list_of_labelled_frames(cohort, tmp_path):
+    e0 = cohort[cohort["embryo_id"] == "e0"]
+    e1 = cohort[cohort["embryo_id"] == "e1"]
+    fig = plot_gene_positivity_status_2d(
+        [("e0", e0), ("e1", e1)], threshold=0.05, genes=["hand2"], verbose=False,
+        save_path=tmp_path / "two_frames.png",
+    )
+    assert (tmp_path / "two_frames.png").exists()
+    # Two embryos, one XY projection each, drawn one row apiece.
+    visible = [ax for ax in fig.axes if ax.get_visible()]
+    assert len(visible) == 2
+    matplotlib.pyplot.close(fig)
+
+
+def test_positivity_status_keeps_or_drops_negative_nuclei(cohort, tmp_path):
+    e0 = cohort[cohort["embryo_id"] == "e0"]
+    kept = plot_gene_positivity_status_2d(
+        e0, threshold=0.05, keep_silent=True, verbose=False,
+        save_path=tmp_path / "kept.png",
+    )
+    drawn_kept = sum(int(c.get_offsets().shape[0]) for ax in kept.axes for c in ax.collections)
+    matplotlib.pyplot.close(kept)
+    assert drawn_kept == len(e0)
+
+    dropped = plot_gene_positivity_status_2d(
+        e0, threshold=0.05, keep_silent=False, verbose=False,
+        save_path=tmp_path / "dropped.png",
+    )
+    drawn_dropped = sum(
+        int(c.get_offsets().shape[0]) for ax in dropped.axes for c in ax.collections
+    )
+    matplotlib.pyplot.close(dropped)
+    assert drawn_dropped < drawn_kept
+
+
+def test_positivity_status_plots_from_an_atlas(cohort, tmp_path):
+    atlas = build_atlas(cohort, reference_embryo_id="e0", k_neighbors=3, verbose=False)
+    fig = plot_gene_positivity_status_2d(
+        atlas, threshold="q0.9", verbose=False, save_path=tmp_path / "atlas.png",
+    )
+    assert (tmp_path / "atlas.png").exists()
+    matplotlib.pyplot.close(fig)
+
+
+# -- plot_additive_gene_2d's legend reads as a colour key, not a frequency table --
+
+def test_additive_gene_2d_combo_legend_has_no_count(cohort, tmp_path):
+    fig = plot_additive_gene_2d(
+        cohort, threshold=0.05, verbose=False, save_path=tmp_path / "gene2d.png",
+    )
+    legend = next(ax.get_legend() for ax in fig.axes if ax.get_legend() is not None)
+    labels = [text.get_text() for text in legend.get_texts()]
+    matplotlib.pyplot.close(fig)
+    assert labels  # something is in the legend
+    assert not any("n=" in label for label in labels)
+
+
+def test_plot_additive_2d_combo_legend_keeps_its_count_by_default(cohort, tmp_path):
+    fig = plot_additive_2d(cohort, genes=["hand2", "tbx1"], mode="dark",
+                           save_path=tmp_path / "additive2d.png")
+    legend = next(ax.get_legend() for ax in fig.axes if ax.get_legend() is not None)
+    labels = [text.get_text() for text in legend.get_texts()]
+    matplotlib.pyplot.close(fig)
+    combo_labels = [label for label in labels if "+" in label]
+    assert combo_labels, "expected at least one combo swatch in this fixture"
+    assert all("n=" in label for label in combo_labels)
+
+
+def test_additive_gene_2d_can_still_ask_for_counts_via_plot_kwargs(cohort, tmp_path):
+    fig = plot_additive_gene_2d(
+        cohort, threshold=0.05, verbose=False, legend_counts=True,
+        save_path=tmp_path / "gene2d_counts.png",
+    )
+    legend = next(ax.get_legend() for ax in fig.axes if ax.get_legend() is not None)
+    labels = [text.get_text() for text in legend.get_texts()]
+    matplotlib.pyplot.close(fig)
+    combo_labels = [label for label in labels if "+" in label]
+    assert combo_labels and all("n=" in label for label in combo_labels)
 
 
 # -- finding masks from an earlier run ----------------------------------------
@@ -763,3 +951,70 @@ def test_every_2d_plot_takes_a_gene_selection(cohort, tmp_path, selection):
         fig = plotter(frame, genes=selection,
                       save_path=tmp_path / f"{plotter.__name__}.png")
         matplotlib.pyplot.close(fig)
+
+
+# -- per-gene intensity colorbars on plot_additive_gene_2d --------------------
+
+def test_additive_style_exposes_the_ceiling_and_cuts_it_used(cohort):
+    """A colorbar has to redraw this exact ramp, so the numbers must be reachable."""
+    e0 = cohort[cohort["embryo_id"] == "e0"]
+    style = additive_style(e0, ["hand2", "tbx1"], threshold=0.05, quantile_clip=0.9)
+
+    summed = e0[["hand2", "tbx1"]].fillna(0).to_numpy().sum(axis=1)
+    assert style["ceiling"] == pytest.approx(np.quantile(summed, 0.9))
+    assert style["cuts"] == resolve_gene_cuts(e0, ["hand2", "tbx1"], 0.05)
+
+
+def test_additive_style_still_returns_ceiling_and_cuts_with_no_genes():
+    """The empty-panel early return must not drop the new keys either."""
+    style = additive_style(pd.DataFrame({"x": [0.0]}), [])
+    assert style["ceiling"] == 0.0
+    assert style["cuts"] == {}
+
+
+def test_gene_colorbars_are_on_by_default_and_add_one_axes_per_gene(cohort, tmp_path):
+    without = plot_additive_gene_2d(
+        cohort, threshold=0.05, genes=["hand2", "tbx1"], verbose=False,
+        show_gene_colorbars=False, save_path=tmp_path / "no_cbar.png",
+    )
+    n_without = len(without.axes)
+    matplotlib.pyplot.close(without)
+
+    with_cbar = plot_additive_gene_2d(
+        cohort, threshold=0.05, genes=["hand2", "tbx1"], verbose=False,
+        save_path=tmp_path / "with_cbar.png",   # show_gene_colorbars defaults True
+    )
+    n_with = len(with_cbar.axes)
+    matplotlib.pyplot.close(with_cbar)
+
+    assert n_with - n_without == 2   # one colorbar per gene in gene_list order
+
+
+def test_gene_colorbar_marks_the_threshold(cohort, tmp_path):
+    fig = plot_additive_gene_2d(
+        cohort, threshold=0.05, genes=["hand2"], verbose=False,
+        save_path=tmp_path / "one_gene_cbar.png",
+    )
+    # The colorbar axes is the last one matplotlib appends to fig.axes -- created
+    # after every panel axes, and there is only one gene here to make one of.
+    cbar_ax = fig.axes[-1]
+    tick_labels = [t.get_text() for t in cbar_ax.get_yticklabels()]
+    assert any("(thr)" in t for t in tick_labels)
+    matplotlib.pyplot.close(fig)
+
+
+def test_gene_colorbars_are_skipped_for_full_color_scale(cohort, tmp_path):
+    """The flat-then-ramp shape does not exist under color_scale="full"."""
+    plain = plot_additive_gene_2d(
+        cohort, threshold=0.05, genes=["hand2", "tbx1"], verbose=False,
+        show_gene_colorbars=False, save_path=tmp_path / "plain.png",
+    )
+    n_plain = len(plain.axes)
+    matplotlib.pyplot.close(plain)
+
+    full_scale = plot_additive_gene_2d(
+        cohort, threshold=0.05, genes=["hand2", "tbx1"], verbose=False,
+        style_kwargs={"color_scale": "full"}, save_path=tmp_path / "full.png",
+    )
+    matplotlib.pyplot.close(full_scale)
+    assert len(full_scale.axes) == n_plain
