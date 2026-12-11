@@ -204,12 +204,16 @@ def read_voxel_size(
 
 
 def load_nd2_volume(
-    nd2_path: str | Path, verbose: bool = True
+    nd2_path: str | Path, verbose: bool = True, position: Optional[int] = None,
 ) -> Tuple[np.ndarray, Dict[str, int], Tuple[str, ...]]:
     """Load a full ND2 as ``(Z, C, Y, X)``.
 
     Returns the stack, a ``{"c", "z"}`` size dict, and the microscope's own
     channel names (e.g. ``("DAPI", "FITC", "TRITC", "Cy5")``).
+
+    ``position`` selects one stage position (the ND2 ``v`` axis) of a
+    multi-position file.  A multi-position file read without ``position``
+    raises: nd2reader would otherwise silently return position 0 only.
     """
     from nd2reader import ND2Reader
 
@@ -218,9 +222,18 @@ def load_nd2_volume(
     with ND2Reader(str(nd2_path)) as nd2_file:
         c_size = nd2_file.sizes.get("c", 1)
         z_size = nd2_file.sizes.get("z", 1)
+        v_size = nd2_file.sizes.get("v", 1)
+        if v_size > 1 and position is None:
+            raise ValueError(
+                f"{Path(nd2_path).name}: {v_size} stage positions; pass position=0..{v_size - 1}"
+            )
+        if position is not None and not 0 <= position < v_size:
+            raise ValueError(f"{Path(nd2_path).name}: position {position} not in 0..{v_size - 1}")
         channel_names = tuple(nd2_file.metadata.get("channels") or ())
         channel_stacks: List[np.ndarray] = []
         for channel_index in range(c_size):
+            if position is not None:
+                nd2_file.default_coords["v"] = position
             nd2_file.default_coords["c"] = channel_index
             nd2_file.iter_axes = "z"
             channel_stacks.append(np.stack([frame for frame in nd2_file], axis=0))
@@ -293,6 +306,7 @@ def load_embryo(
     expected_xy: Optional[Tuple[int, int]] = EXPECTED_XY,
     strict_xy: bool = False,
     verbose: bool = True,
+    position: Optional[int] = None,
 ) -> EmbryoVolume:
     """Load, z-bin and normalise one ND2 file.
 
@@ -301,13 +315,14 @@ def load_embryo(
             by default because a cohort of raw stacks is several GB.
         expected_xy: frame size to check against (``None`` disables the check).
         strict_xy: raise instead of warning when the frame size differs.
+        position: stage position of a multi-position ND2 (required for those).
     """
     nd2_path = Path(nd2_path)
     if name is None:
         name = parse_embryo_name(nd2_path)
 
     voxel = read_voxel_size(nd2_path, xy_um=xy_um, z_um=z_um)
-    stack_zcyx, sizes, channel_names = load_nd2_volume(nd2_path, verbose=verbose)
+    stack_zcyx, sizes, channel_names = load_nd2_volume(nd2_path, verbose=verbose, position=position)
     check_xy_shape(
         stack_zcyx.shape[-2:], label=nd2_path.name, expected=expected_xy, strict=strict_xy
     )

@@ -295,6 +295,74 @@ def plot(
     typer.secho(f"figures -> {output_root}", fg=typer.colors.GREEN)
 
 
+pipeline_app = typer.Typer(
+    no_args_is_help=True,
+    help="Uniform config-driven pipeline: every embryo processed by the same rules (see register_embryos.pipeline).",
+)
+app.add_typer(pipeline_app, name="pipeline")
+
+
+@pipeline_app.command("manifest")
+def pipeline_manifest(config: Path = typer.Argument(..., help="pipeline config JSON")) -> None:
+    """Write <out>/manifest.csv: ND2, stage position, panel, voxel size and flags per embryo."""
+    from .pipeline import load_config
+    from .pipeline.manifest import build_manifest
+
+    df = build_manifest(load_config(config))
+    typer.echo(df.to_string(index=False))
+
+
+@pipeline_app.command("segment")
+def pipeline_segment(
+    config: Path = typer.Argument(..., help="pipeline config JSON"),
+    embryo: Optional[List[str]] = typer.Option(None, "--embryo", "-e", help="short id(s); default: every embryo"),
+    cpu: bool = typer.Option(False, help="run Cellpose on CPU (slow; default GPU)"),
+) -> None:
+    """Segment nuclei with the config's DAPI recipe; one npz + json sidecar per embryo."""
+    from .pipeline import load_config
+    from .pipeline.segment import segment_one
+
+    cfg = load_config(config)
+    for s in embryo or cfg.embryos:
+        m = segment_one(cfg, s, gpu=not cpu)
+        typer.echo(f"[SEGMENT] {s}: {m['n_nuclei']} nuclei ({m['relink_pairs']} re-linked pairs), {m['minutes']} min")
+
+
+@pipeline_app.command("measure")
+def pipeline_measure(
+    config: Path = typer.Argument(..., help="pipeline config JSON"),
+    embryo: Optional[List[str]] = typer.Option(None, "--embryo", "-e", help="short id(s); default: every embryo"),
+) -> None:
+    """Per-nucleus gene intensity (each embryo's own window, per-gene territory); csv.gz + json per embryo."""
+    from .pipeline import load_config
+    from .pipeline.measure import measure_one
+
+    cfg = load_config(config)
+    for s in embryo or cfg.embryos:
+        m = measure_one(cfg, s)
+        sig = ", ".join(f"{g} {v.get('signal_frac_of_tissue', float('nan')):.1%}" for g, v in m["gene"].items())
+        typer.echo(f"[MEASURE] {s}: {m['n_nuclei']} nuclei; signal/tissue {sig}; {m['minutes']} min")
+
+
+@pipeline_app.command("register")
+def pipeline_register(
+    config: Path = typer.Argument(..., help="pipeline config JSON"),
+    embryo: Optional[List[str]] = typer.Option(None, "--embryo", "-e", help="short id(s); default: every embryo"),
+    group: bool = typer.Option(False, help="register to a WT group template instead of the single reference"),
+    n_iter: int = typer.Option(3, help="template iterations (with --group)"),
+) -> None:
+    """Register every embryo into the reference frame (default: DAPI midline init + midline-locked OT)."""
+    from .pipeline import load_config
+    from .pipeline.register import register_all, register_group
+
+    cfg = load_config(config)
+    if group:
+        register_group(cfg, embryos=embryo, n_iter=n_iter)
+    else:
+        register_all(cfg, embryos=embryo)
+    typer.secho(f"registered -> {cfg.out / 'register'}", fg=typer.colors.GREEN)
+
+
 @app.command()
 def version() -> None:
     """Print the installed version."""
